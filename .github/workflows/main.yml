@@ -1,0 +1,141 @@
+
+name: Build VLC Offline Setup
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+  schedule:
+    - cron: "0 4 1 * *"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            docker_platform: linux/amd64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            docker_platform: linux/arm64
+
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            docker.io python3 python3-venv python3-tk \
+            python3-dev build-essential patchelf curl \
+            ca-certificates zstd dpkg-dev
+
+      - name: Build VLC offline package repository
+        env:
+          DOCKER_DEFAULT_PLATFORM: ${{ matrix.docker_platform }}
+        run: |
+          mkdir -p dist/repo
+
+          docker run --rm --platform "$DOCKER_DEFAULT_PLATFORM" \
+            -v "$PWD/dist/repo:/out" ubuntu:24.04 bash -euxc '
+              export DEBIAN_FRONTEND=noninteractive
+
+              apt-get update
+              apt-get install -y --no-install-recommends --download-only vlc
+
+              cp /var/cache/apt/archives/*.deb /out/
+
+              apt-get install -y --no-install-recommends dpkg-dev
+
+              cd /out
+              dpkg-scanpackages --multiversion . /dev/null | gzip -9c > Packages.gz
+
+              test -s Packages.gz
+
+              echo "Package count:"
+              find . -maxdepth 1 -name "*.deb" | wc -l
+
+              du -sh /out
+            '
+
+      - name: Test offline install
+        env:
+          DOCKER_DEFAULT_PLATFORM: ${{ matrix.docker_platform }}
+        run: |
+          docker run --rm --network none --platform "$DOCKER_DEFAULT_PLATFORM" \
+            -v "$PWD/dist/repo:/repo:ro" \
+            -v "$PWD/scripts/install-vlc.sh:/install-vlc.sh:ro" \
+            ubuntu:24.04 bash -euxc '
+              bash /install-vlc.sh /repo
+
+              dpkg-query -W -f="${Status}\n" vlc \
+                | grep -q "install ok installed"
+
+              echo "OFFLINE INSTALL TEST PASSED"
+            '
+
+      - name: Build GUI executable
+        run: |
+          python3 -m venv .venv
+          . .venv/bin/activate
+
+          python -m pip install --upgrade pip
+          python -m pip install pyinstaller
+
+          pyinstaller --clean --noconfirm --onefile \
+            --name installer app/installer.py
+
+          test -x dist/installer
+
+      - name: Package AppImage
+        run: |
+          bash scripts/build-appimage.sh "${{ matrix.arch }}" "$PWD/dist"
+
+          ls -lh "dist/VLC-Offline-Setup-${{ matrix.arch }}.AppImage"
+
+          sha256sum "dist/VLC-Offline-Setup-${{ matrix.arch }}.AppImage" \
+            > "dist/VLC-Offline-Setup-${{ matrix.arch }}.AppImage.sha256"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VLC-Offline-Setup-${{ matrix.arch }}
+          path: |
+            dist/VLC-Offline-Setup-${{ matrix.arch }}.AppImage
+            dist/VLC-Offline-Setup-${{ matrix.arch }}.AppImage.sha256
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+
+    steps:
+      - name: Download all architecture artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: VLC Offline Setup build ${{ github.run_number }}
+          files: |
+            release-files/VLC-Offline-Setup-amd64.AppImage
+            release-files/VLC-Offline-Setup-amd64.AppImage.sha256
+            release-files/VLC-Offline-Setup-arm64.AppImage
+            release-files/VLC-Offline-Setup-arm64.AppImage.sha256
