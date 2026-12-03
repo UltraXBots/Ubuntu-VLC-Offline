@@ -34,8 +34,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # Docker is already available on GitHub-hosted runners.
-      # Do not install docker.io again; it can conflict with containerd.io.
       - name: Install build tools
         run: |
           sudo apt-get update
@@ -53,6 +51,7 @@ jobs:
             dpkg-dev
 
           docker --version
+          docker info
 
       - name: Build VLC offline package repository
         env:
@@ -69,25 +68,66 @@ jobs:
 
               apt-get update
 
+              apt-get install -y --no-install-recommends dpkg-dev
+
+              apt-get clean
+
+              echo "Checking VLC package availability..."
+              apt-cache policy vlc
+
+              echo "Downloading VLC and dependencies..."
+
               apt-get install -y \
-                --no-install-recommends \
                 --download-only \
+                --reinstall \
+                --no-install-recommends \
                 vlc
 
-              cp /var/cache/apt/archives/*.deb /out/
+              echo "Copying downloaded packages..."
+
+              find /var/cache/apt/archives \
+                -maxdepth 1 \
+                -type f \
+                -name "*.deb" \
+                -exec cp -t /out {} +
+
+              COUNT=$(find /out -maxdepth 1 -name "*.deb" | wc -l)
+
+              echo "Downloaded packages: $COUNT"
+
+              if [ "$COUNT" -eq 0 ]; then
+                echo "ERROR: No Debian packages downloaded!"
+                exit 1
+              fi
 
               cd /out
 
-              dpkg-scanpackages --multiversion . /dev/null \
-                | gzip -9c > Packages.gz
+              echo "Generating package index..."
 
+              dpkg-scanpackages --multiversion . /dev/null \
+                > Packages
+
+              if ! grep -q "^Package: vlc$" Packages; then
+                echo "ERROR: VLC package missing from Packages index!"
+                cat Packages
+                exit 1
+              fi
+
+              gzip -9c Packages > Packages.gz
+
+              gzip -t Packages.gz
               test -s Packages.gz
 
-              echo "Package count:"
+              echo "Downloaded package count:"
               find . -maxdepth 1 -name "*.deb" | wc -l
+
+              echo "VLC package information:"
+              grep -A 8 "^Package: vlc$" Packages
 
               echo "Repository size:"
               du -sh /out
+
+              echo "VLC OFFLINE REPOSITORY CREATED SUCCESSFULLY"
             '
 
       - name: Test offline installation
@@ -133,12 +173,15 @@ jobs:
             "${{ matrix.arch }}" \
             "$PWD/dist"
 
-          ls -lh \
-            "dist/VLC-Offline-Setup-${{ matrix.arch }}.AppImage"
+          test -f "dist/VLC-Offline-Setup-${{ matrix.arch }}.AppImage"
+
+          chmod +x "dist/VLC-Offline-Setup-${{ matrix.arch }}.AppImage"
 
           sha256sum \
             "dist/VLC-Offline-Setup-${{ matrix.arch }}.AppImage" \
             > "dist/VLC-Offline-Setup-${{ matrix.arch }}.AppImage.sha256"
+
+          ls -lh dist/VLC-Offline-Setup-${{ matrix.arch }}.*
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
